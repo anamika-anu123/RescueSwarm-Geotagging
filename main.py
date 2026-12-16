@@ -1,135 +1,131 @@
 """
 main.py
 --------
-The entry point of the RescueSwarm GCS video module.
+The entry point of the RescueSwarm GCS.
 
 What this file does:
-    1. Creates a VideoManager and starts all 3 drone camera threads.
-    2. Every loop iteration:
-        - Asks VideoManager for the latest frame from each drone.
-        - Resizes/labels each frame (or shows "NO SIGNAL" if None).
-        - Gets the telemetry placeholder tile.
-        - Stacks all 4 tiles into a 2x2 grid.
-        - Adds a title bar on top.
-        - Displays the result in one OpenCV window.
-    3. Watches for the "Q" key to exit.
-    4. On exit, stops all threads and releases resources cleanly.
+    1. Starts the 3 video streams (video_manager)  - as before.
+    2. Starts the GPS/telemetry receivers          (drone_telemetry)   - NEW
+    3. Starts person detection + auto screenshots  (detection_manager) - NEW
+    4. Every loop: builds the 2x2 window
+         - each drone tile: video + its OWN GPS/telemetry text + detection boxes
+         - bottom-right tile: a telemetry table for all 3 drones
+    5. Quits cleanly when Q is pressed.
 
-Run this file with:  python main.py
-(See README.md for full setup instructions.)
+Run with:  python main.py
 """
+
+import time
 
 import cv2
 import numpy as np
 
 import config
 import telemetry
+from detection_manager import DetectionManager
+from detector import PersonDetector, draw_detections
+from drone_telemetry import TelemetryManager
+from geotagger import Geotagger
 from video_manager import VideoManager
 
+# Detection boxes older than this (seconds) are not drawn any more.
+BOX_MAX_AGE_SECONDS = 1.5
 
-def make_no_signal_tile(label):
-    """
-    Builds a placeholder image shown when a drone's video isn't available.
-    Same size as a normal video tile so it fits the grid perfectly.
-    """
+
+def make_no_signal_tile():
+    """Creates a plain black tile with red 'NO SIGNAL' text on it."""
     tile = np.zeros((config.TILE_HEIGHT, config.TILE_WIDTH, 3), dtype=np.uint8)
-
-    text = "NO SIGNAL"
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    text_size = cv2.getTextSize(text, font, 1.2, 3)[0]
-    text_x = (config.TILE_WIDTH - text_size[0]) // 2
-    text_y = config.TILE_HEIGHT // 2
-    cv2.putText(tile, text, (text_x, text_y), font, 1.2, (0, 0, 255), 3)
-
+    cv2.putText(
+        tile, "NO SIGNAL",
+        (config.TILE_WIDTH // 2 - 110, config.TILE_HEIGHT // 2 - 20),
+        cv2.FONT_HERSHEY_SIMPLEX, 1.2,
+        (0, 0, 255),                            # red (OpenCV uses BGR, not RGB)
+        3,
+    )
     return tile
 
 
-def add_label(tile, label):
-    """
-    Draws a small label (e.g. "DRONE 1") in the top-left corner of a tile.
-    Returns a NEW image so we don't accidentally modify a frame that's still
-    being used elsewhere.
-    """
-    labeled = tile.copy()
-    cv2.rectangle(labeled, (0, 0), (150, 30), (0, 0, 0), -1)  # label background
+def label_tile(tile, text):
+    """Stamps a small black label box + text in the top-left of a tile."""
+    text_width = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)[0][0]
+    cv2.rectangle(tile, (0, 0), (text_width + 16, 30), (0, 0, 0), -1)  # black box
     cv2.putText(
-        labeled, label, (8, 21),
-        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2,
+        tile, text, (8, 21),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2,  # white text
     )
-    return labeled
+    return tile
 
 
-def prepare_tile(frame, label):
-    """
-    Takes a raw frame (or None) for one drone and returns a properly sized,
-    labeled tile ready to be placed into the grid.
-    """
-    if frame is None:
-        tile = make_no_signal_tile(label)
-    else:
-        tile = cv2.resize(frame, (config.TILE_WIDTH, config.TILE_HEIGHT))
+def build_display(frames, drone_names, telemetry_manager, detection_manager):
+    """Builds the complete window image (title bar + 2x2 grid)."""
 
-    return add_label(tile, label)
+    # ----- the 3 drone tiles -----
+    tiles = []
+    snapshots = {}
+    for name in drone_names:
+        frame = frames.get(name)
 
+        if frame is None:
+            tile = make_no_signal_tile()
+        else:
+            tile = cv2.resize(frame, (config.TILE_WIDTH, config.TILE_HEIGHT))
 
-def build_grid(drone_names, frames):
-    """
-    Builds the full 2x2 GCS layout:
+            # Draw boxes around people, if the detector found some very recently.
+            result = detection_manager.get_latest(name)
+            if result is not None and time.time() - result.timestamp < BOX_MAX_AGE_SECONDS:
+                draw_detections(tile, result.detections, result.frame_w, result.frame_h)
 
-        DRONE 1        | DRONE 2
-        ----------------+----------------
-        DRONE 3        | MAP / TELEMETRY
+        tile = label_tile(tile, name)
 
-    drone_names: list of 3 names in order, e.g. ["DRONE 1", "DRONE 2", "DRONE 3"]
-    frames:      dict {name: frame_or_None} from VideoManager.get_frames()
-    """
-    tile1 = prepare_tile(frames.get(drone_names[0]), drone_names[0])
-    tile2 = prepare_tile(frames.get(drone_names[1]), drone_names[1])
-    tile3 = prepare_tile(frames.get(drone_names[2]), drone_names[2])
-    tile4 = add_label(telemetry.get_placeholder_tile(), "MAP / TELEMETRY")
+        # THIS drone's GPS + telemetry, taken from THIS drone's own receiver.
+        snapshot = telemetry_manager.get_snapshot(name)
+        snapshots[name] = snapshot
+        tile = telemetry.draw_overlay(tile, snapshot)
 
-    top_row = np.hstack((tile1, tile2))
-    bottom_row = np.hstack((tile3, tile4))
+        tiles.append(tile)
+
+    # ----- the 4th tile: telemetry table for all drones -----
+    saved_counts = {name: detection_manager.get_saved_count(name) for name in drone_names}
+    info_tile = telemetry.get_telemetry_tile(snapshots, saved_counts)
+    info_tile = label_tile(info_tile, "MAP / TELEMETRY")
+
+    # ----- glue everything into a 2x2 grid -----
+    top_row = np.hstack((tiles[0], tiles[1]))        # DRONE 1 | DRONE 2
+    bottom_row = np.hstack((tiles[2], info_tile))    # DRONE 3 | TELEMETRY
     grid = np.vstack((top_row, bottom_row))
 
+    # ----- title bar -----
+   
+   # ----- return grid without title bar -----
     return grid
 
-
-def add_title_bar(grid):
-    """Adds a title bar with the window/app name above the 2x2 grid."""
-    bar_height = 40
-    width = grid.shape[1]
-
-    title_bar = np.zeros((bar_height, width, 3), dtype=np.uint8)
-    text = config.WINDOW_TITLE
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    text_size = cv2.getTextSize(text, font, 0.9, 2)[0]
-    text_x = (width - text_size[0]) // 2
-    text_y = (bar_height + text_size[1]) // 2
-    cv2.putText(title_bar, text, (text_x, text_y), font, 0.9, (255, 255, 255), 2)
-
-    return np.vstack((title_bar, grid))
-
-
 def main():
-    # Fixed order so DRONE 1 / DRONE 2 / DRONE 3 always land in the same
-    # grid position regardless of dict ordering.
+    # Fixed order so DRONE 1 / DRONE 2 / DRONE 3 always land in the same place.
     drone_names = list(config.DRONE_STREAMS.keys())
 
+    # Create everything.
     video_manager = VideoManager()
+    telemetry_manager = TelemetryManager()
+    detector = PersonDetector()
+    geotagger = Geotagger()
+    detection_manager = DetectionManager(
+        video_manager, telemetry_manager, detector, geotagger
+    )
+
+    # Start everything (each part runs in its own background thread(s)).
     video_manager.start_all()
+    telemetry_manager.start_all()
+    detection_manager.start_all()
 
     window_name = config.WINDOW_TITLE
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
 
-    print("RescueSwarm GCS running. Press 'Q' in the video window to quit.")
+    print("Running. Press Q in the video window to quit.")
 
     try:
         while True:
             frames = video_manager.get_frames()
-            grid = build_grid(drone_names, frames)
-            display = add_title_bar(grid)
-
+            display = build_display(frames, drone_names, telemetry_manager, detection_manager)
             cv2.imshow(window_name, display)
 
             key = cv2.waitKey(1) & 0xFF
@@ -137,14 +133,14 @@ def main():
                 print("Q pressed. Shutting down...")
                 break
 
-            # If the user closes the window with the X button, exit too.
             if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
                 print("Window closed. Shutting down...")
                 break
 
     finally:
-        # This block always runs, even if something above raises an error,
-        # so we never leave camera threads running in the background.
+        # Always runs, even after an error, so nothing is left running.
+        detection_manager.stop_all()
+        telemetry_manager.stop_all()
         video_manager.stop_all()
         cv2.destroyAllWindows()
         print("Shutdown complete. All streams stopped and resources released.")

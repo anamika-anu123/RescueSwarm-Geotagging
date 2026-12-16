@@ -1,4 +1,29 @@
+# RescueSwarm GCS - Python packages
+# Install everything below with:   pip install -r requirements.txt
+
+# Resizing frames, drawing text/labels, and showing the GCS window
 opencv-python>=4.8.0
+
+# Video frames are NumPy arrays; also used to build the 2x2 grid
 numpy>=1.24.0
 
+# Reads GPS + telemetry from the drones (MAVLink messages)
+pymavlink>=2.4.41
+
+# ----------------------------------------------------------------------
+# ONLY when your YOLO model is ready (DETECTION_MODE = "yolo"):
+# install the library your model needs. For an Ultralytics YOLO model:
+#     pip install ultralytics
+# (left out here on purpose so a normal install does not download it)
+# ----------------------------------------------------------------------
+
+# ----------------------------------------------------------------------
+# NOT installed by pip (install these separately, once):
+#   1. Python 3.10 or newer      -> python.org/downloads
+#                                   (tick "Add python.exe to PATH")
+#   2. GStreamer (Windows MSVC 64-bit runtime, "Complete" install)
+#                                -> gstreamer.freedesktop.org
+#      It must end up at the path set in config.py (GST_LAUNCH_PATH):
+#      C:\Program Files\gstreamer\1.0\msvc_x86_64\bin\gst-launch-1.0.exe
+# ----------------------------------------------------------------------
 
